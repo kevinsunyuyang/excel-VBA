@@ -1,0 +1,495 @@
+Option Explicit
+
+' ==============================================================================
+' 模块功能：多Sheet全量装箱单提取 (遍历所有"装箱单"工作表)
+' 核心逻辑：
+' 1. Sheet筛选：遍历所有包含 "装箱单" 或 "Packing" 的工作表（不再只取第一个）。
+' 2. 表头定位：在每个符合条件的Sheet中，仅搜索包含 "物料名称" 或 "货名" 的单元格。
+' 3. 提取规则：锁定表头所在列，强制提取 (表头列) 和 (表头列+1) 的数据，所有Sheet数据累加。
+' 4. 查重逻辑：对每个Sheet独立进行300行扫描，若单Sheet内出现多次表头则标记需核对。
+' ==============================================================================
+
+' 定义数据结构
+Private Type T_ItemData
+    Name As String
+    Spec As String
+End Type
+
+' 主程序入口
+Sub RunBatchProcess_MultiSheet()
+    Dim fso As Object
+    Dim rootFolder As Object, subFolder As Object
+    Dim file As Object
+    Dim rootPath As String, outputFolderPath As String
+    
+    ' 文件路径
+    Dim pathFile1 As String, pathFile2 As String
+    
+    ' Excel对象
+    Dim wb1 As Workbook, wb2 As Workbook, wbNew As Workbook
+    Dim wbLog As Workbook, wsLog As Worksheet
+    Dim wsTemplate As Worksheet
+    Dim app As Application
+    
+    ' 数据变量
+    Dim contractNo As String, shipNo As String
+    Dim extractedItems() As T_ItemData
+    Dim itemCount As Long
+    
+    ' 状态变量
+    Dim logRow As Long
+    Dim processStatus As String
+    Dim detailMsg As String
+    Dim statusCode As Integer     ' 1:绿, 2:黄, 3:红, 4:灰, 5:紫
+    Dim hasBasicInfo As Boolean
+    
+    ' 1. 初始化
+    Set app = Application
+    With app
+        .ScreenUpdating = False
+        .DisplayAlerts = False
+        .Calculation = xlCalculationManual
+    End With
+    
+    ' 锁定模板
+    Set wsTemplate = ThisWorkbook.Worksheets(1)
+    
+    ' 2. 选择目录
+    With Application.FileDialog(msoFileDialogFolderPicker)
+        .Title = "【第一步】请选择包含业务子文件夹的总目录"
+        If .Show = -1 Then
+            rootPath = .SelectedItems(1)
+        Else
+            Exit Sub
+        End If
+    End With
+    
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    Set rootFolder = fso.GetFolder(rootPath)
+    
+    ' 输出目录
+    outputFolderPath = rootPath & "\汇总结果"
+    If Not fso.FolderExists(outputFolderPath) Then fso.CreateFolder (outputFolderPath)
+    
+    ' 日志表
+    Set wbLog = app.Workbooks.Add
+    Set wsLog = wbLog.Worksheets(1)
+    SetupLogHeader wsLog
+    logRow = 2
+    
+    ' ==========================================================================
+    ' 3. 遍历循环
+    ' ==========================================================================
+    For Each subFolder In rootFolder.SubFolders
+        If subFolder.Path <> outputFolderPath Then
+            
+            ' 重置变量
+            pathFile1 = "": pathFile2 = ""
+            contractNo = "": shipNo = ""
+            itemCount = 0
+            Erase extractedItems
+            processStatus = "未知"
+            detailMsg = ""
+            statusCode = 0
+            hasBasicInfo = False
+            
+            ' 3.1 找文件
+            For Each file In subFolder.Files
+                If Not file.Name Like "~$*" And (InStr(LCase(file.Name), ".xls") > 0) Then
+                    If Left(file.Name, 2) = "1." Then pathFile1 = file.Path
+                    If Left(file.Name, 2) = "2." Then pathFile2 = file.Path
+                End If
+            Next file
+            
+            ' 3.2 处理1号文件 (基础信息)
+            If pathFile1 = "" Then
+                processStatus = "缺失文件"
+                detailMsg = "缺失1号基础信息文件"
+                statusCode = 4
+            Else
+                On Error Resume Next
+                Set wb1 = app.Workbooks.Open(pathFile1, ReadOnly:=True)
+                If Err.Number <> 0 Then
+                    processStatus = "文件损坏"
+                    detailMsg = "1号文件无法打开"
+                    statusCode = 5
+                    Err.Clear
+                Else
+                    ExtractBasicInfo wb1.Worksheets(1), contractNo, shipNo
+                    wb1.Close False
+                    
+                    If contractNo <> "" Or shipNo <> "" Then
+                        hasBasicInfo = True
+                    Else
+                        processStatus = "数据缺失"
+                        detailMsg = "1号文件中未找到合同号或发运编号"
+                        statusCode = 5
+                    End If
+                End If
+                On Error GoTo 0
+            End If
+            
+            ' 3.3 处理2号文件 (装箱单)
+            If hasBasicInfo Then
+                If pathFile2 = "" Then
+                    processStatus = "缺失文件"
+                    detailMsg = "有基础信息但缺失2号装箱单"
+                    statusCode = 4
+                Else
+                    On Error Resume Next
+                    Set wb2 = app.Workbooks.Open(pathFile2, ReadOnly:=True)
+                    If Err.Number <> 0 Then
+                         processStatus = "文件损坏"
+                         detailMsg = "2号文件无法打开"
+                         statusCode = 5
+                         Err.Clear
+                    Else
+                        On Error GoTo 0
+                        
+                        ' *** 核心提取逻辑 (多Sheet版) ***
+                        Dim resultType As Integer
+                        resultType = ProcessPackingList_MultiSheet(wb2, extractedItems, itemCount)
+                        
+                        wb2.Close False
+                        
+                        Select Case resultType
+                            Case 1
+                                processStatus = "正常输出"
+                                detailMsg = "成功提取 " & itemCount & " 行数据"
+                                statusCode = 1 ' 绿
+                            Case 2
+                                processStatus = "需手动核对"
+                                detailMsg = "检测到单页内多表头(疑似联页)，已合并提取 " & itemCount & " 行"
+                                statusCode = 2 ' 黄
+                            Case 3
+                                processStatus = "未查询到表头"
+                                detailMsg = "所有装箱单Sheet中均未找到'物料名称'字段"
+                                statusCode = 3 ' 红
+                            Case 4
+                                processStatus = "格式不符"
+                                detailMsg = "未找到名称含'装箱单'的工作表"
+                                statusCode = 5 ' 紫
+                        End Select
+                    End If
+                End If
+            End If
+            
+            ' 3.4 生成结果文件
+            If hasBasicInfo Then
+                wsTemplate.Copy
+                Set wbNew = app.ActiveWorkbook
+                
+                With wbNew.Worksheets(1)
+                    ' 清理B5以下
+                    .Range("B5:C5000").ClearContents
+                    
+                    ' 填 B2/C2
+                    .Range("B2").Value = contractNo
+                    .Range("C2").Value = shipNo
+                    
+                    ' 填 明细
+                    If itemCount > 0 Then
+                        Dim arrN() As String, arrS() As String
+                        ReDim arrN(1 To itemCount, 1 To 1)
+                        ReDim arrS(1 To itemCount, 1 To 1)
+                        
+                        Dim i As Long
+                        For i = 1 To itemCount
+                            arrN(i, 1) = extractedItems(i).Name
+                            arrS(i, 1) = extractedItems(i).Spec
+                        Next i
+                        
+                        ' 强制坐标 B5 / C5
+                        .Range("B5").Resize(itemCount, 1).Value = arrN
+                        .Range("C5").Resize(itemCount, 1).Value = arrS
+                        
+                        ' 序号
+                        .Range("A5").Value = 1
+                        If itemCount > 1 Then
+                            .Range("A5").Resize(itemCount, 1).DataSeries Rowcol:=xlColumns, Type:=xlLinear, Step:=1
+                        End If
+                    End If
+                    
+                    ' 联页警告
+                    If statusCode = 2 Then
+                        .Range("E1").Value = "?? 系统提示：检测到复杂分页，请人工核对完整性！"
+                        .Range("E1").Font.color = vbRed
+                        .Range("E1").Font.Bold = True
+                    End If
+                    
+                    ' 删按钮
+                    Dim shp As Shape
+                    For Each shp In .Shapes
+                        shp.Delete
+                    Next shp
+                End With
+                
+                ' 保存
+                Dim saveName As String
+                If contractNo = "" Then contractNo = "无合同号_" & shipNo
+                saveName = CleanFileName(contractNo) & "产品归类信息采集表.xlsx"
+                
+                On Error Resume Next
+                wbNew.SaveAs Filename:=outputFolderPath & "\" & saveName, FileFormat:=xlOpenXMLWorkbook
+                wbNew.Close False
+                On Error GoTo 0
+            End If
+            
+            ' 3.5 写日志
+            WriteLog wsLog, logRow, subFolder.Name, contractNo, processStatus, detailMsg, statusCode
+            logRow = logRow + 1
+            
+        End If
+    Next subFolder
+    
+    ' 收尾
+    wsLog.Columns("A:E").AutoFit
+    On Error Resume Next
+    wbLog.SaveAs Filename:=outputFolderPath & "\00_处理核对清单.xlsx"
+    wbLog.Close False
+    On Error GoTo 0
+    
+    With app
+        .Calculation = xlCalculationAutomatic
+        .ScreenUpdating = True
+        .DisplayAlerts = True
+    End With
+    
+    MsgBox "处理完成！" & vbCrLf & "已支持多Sheet全量提取。", vbInformation
+End Sub
+
+' ==============================================================================
+' 核心函数：遍历多Sheet + 精准定位 + 查重
+' ==============================================================================
+Function ProcessPackingList_MultiSheet(wb As Workbook, ByRef Items() As T_ItemData, ByRef Count As Long) As Integer
+    Dim ws As Worksheet
+    Dim foundSheet As Boolean
+    Dim validHeaderFoundTotal As Boolean
+    Dim hasDuplicateHeaderIssue As Boolean
+    
+    foundSheet = False
+    validHeaderFoundTotal = False
+    hasDuplicateHeaderIssue = False
+    
+    ' 遍历所有Sheet，只要名字对就处理
+    For Each ws In wb.Worksheets
+        If InStr(ws.Name, "装箱单") > 0 Or InStr(LCase(ws.Name), "packing") > 0 Then
+            foundSheet = True
+            
+            ' 处理单个Sheet
+            Dim sheetResult As Integer ' 1:正常找到, 2:有重复表头, 3:没找到
+            sheetResult = ExtractFromSingleSheet(ws, Items, Count)
+            
+            If sheetResult = 1 Or sheetResult = 2 Then
+                validHeaderFoundTotal = True
+            End If
+            
+            If sheetResult = 2 Then
+                hasDuplicateHeaderIssue = True
+            End If
+        End If
+    Next ws
+    
+    ' 汇总判定状态
+    If Not foundSheet Then
+        ProcessPackingList_MultiSheet = 4 ' 无装箱单Sheet
+        Exit Function
+    End If
+    
+    If Not validHeaderFoundTotal Then
+        ProcessPackingList_MultiSheet = 3 ' 有Sheet但没数据
+        Exit Function
+    End If
+    
+    If hasDuplicateHeaderIssue Then
+        ProcessPackingList_MultiSheet = 2 ' 某个Sheet里发现了重复表头
+    Else
+        ProcessPackingList_MultiSheet = 1 ' 一切正常
+    End If
+    
+End Function
+
+' 辅助：处理单个Sheet的提取逻辑
+Function ExtractFromSingleSheet(ws As Worksheet, ByRef Items() As T_ItemData, ByRef Count As Long) As Integer
+    ' 扫描前300行
+    Dim headerRowCount As Integer
+    Dim firstHeaderCell As Range
+    Dim r As Long, c As Integer
+    Dim cellVal As String
+    
+    headerRowCount = 0
+    Set firstHeaderCell = Nothing
+    
+    ' 遍历行
+    For r = 1 To 300
+        Dim isHeaderRow As Boolean
+        isHeaderRow = False
+        
+        ' 遍历列 (假设表头在前20列内)
+        For c = 1 To 20
+            cellVal = Replace(ws.Cells(r, c).Value, " ", "") ' 去掉空格
+            
+            ' 唯一的判断依据：包含 "物料名称" 或 "货名"
+            If InStr(cellVal, "物料名称") > 0 Or InStr(cellVal, "货名") > 0 Then
+                
+                isHeaderRow = True
+                
+                ' 记录本Sheet第一个发现的表头位置
+                If firstHeaderCell Is Nothing Then
+                    Set firstHeaderCell = ws.Cells(r, c)
+                End If
+                
+                Exit For
+            End If
+        Next c
+        
+        If isHeaderRow Then
+            headerRowCount = headerRowCount + 1
+        End If
+    Next r
+    
+    ' 判定结果
+    If headerRowCount = 0 Then
+        ExtractFromSingleSheet = 3 ' 没找到
+        Exit Function
+    End If
+    
+    ' 提取数据
+    If Not firstHeaderCell Is Nothing Then
+        Dim nameCol As Long, specCol As Long
+        nameCol = firstHeaderCell.Column
+        specCol = nameCol + 1 ' 强制右侧一列
+        
+        ExtractBlock ws, firstHeaderCell.Row + 1, nameCol, specCol, Items, Count
+    End If
+    
+    ' 返回状态
+    If headerRowCount > 1 Then
+        ExtractFromSingleSheet = 2 ' 发现了多行表头 -> 需核对
+    Else
+        ExtractFromSingleSheet = 1 ' 正常
+    End If
+End Function
+
+
+' 辅助：提取数据块
+Sub ExtractBlock(ws As Worksheet, startRow As Long, nCol As Long, sCol As Long, ByRef Items() As T_ItemData, ByRef Count As Long)
+    Dim r As Long
+    Dim tName As String, tSpec As String
+    
+    r = startRow
+    Do
+        ' 安全熔断
+        If r > startRow + 500 Then Exit Do
+        
+        tName = Trim(ws.Cells(r, nCol).Value)
+        tSpec = Trim(ws.Cells(r, sCol).Value)
+        
+        ' 退出条件：遇到合计、Total
+        If InStr(tName, "合计") > 0 Or InStr(tName, "Total") > 0 Then Exit Do
+        
+        ' 退出条件：遇到新的表头字样
+        If InStr(tName, "物料名称") > 0 Or InStr(tName, "货名") > 0 Then Exit Do
+        
+        ' 空行跳过/退出逻辑
+        If tName = "" And tSpec = "" Then
+            ' 连续两行空才彻底退出
+            If Trim(ws.Cells(r + 1, nCol).Value) = "" Then Exit Do
+        Else
+            Count = Count + 1
+            ReDim Preserve Items(1 To Count)
+            Items(Count).Name = tName
+            Items(Count).Spec = tSpec
+        End If
+        r = r + 1
+    Loop
+End Sub
+
+' ==============================================================================
+' 基础功能
+' ==============================================================================
+Sub ExtractBasicInfo(ws As Worksheet, ByRef cNo As String, ByRef sNo As String)
+    Dim rng As Range, cell As Range
+    Set rng = ws.Range("A1:Z50")
+    
+    Set cell = rng.Find(What:="发运编号", LookIn:=xlValues, LookAt:=xlPart)
+    If Not cell Is Nothing Then sNo = GetRightVal(cell)
+    
+    Set cell = rng.Find(What:="国内合同号", LookIn:=xlValues, LookAt:=xlPart)
+    If cell Is Nothing Then Set cell = rng.Find(What:="合同号", LookIn:=xlValues, LookAt:=xlPart)
+    If Not cell Is Nothing Then cNo = GetRightVal(cell)
+End Sub
+
+Function GetRightVal(cell As Range) As String
+    Dim v As String
+    If cell.MergeCells Then
+        v = cell.MergeArea.Offset(0, 1).Cells(1, 1).Value
+    Else
+        v = cell.Offset(0, 1).Value
+    End If
+    If Trim(v) = "" Or Trim(v) = ":" Or Trim(v) = "：" Then
+        v = cell.Offset(0, 2).Value
+    End If
+    GetRightVal = Trim(v)
+End Function
+
+Sub SetupLogHeader(ws As Worksheet)
+    With ws
+        .Cells(1, 1).Value = "文件夹名"
+        .Cells(1, 2).Value = "合同号"
+        .Cells(1, 3).Value = "状态"
+        .Cells(1, 4).Value = "详情说明"
+        .Cells(1, 5).Value = "颜色说明: 绿=正常, 黄=需手动, 红=无数据"
+        .Range("A1:E1").Font.Bold = True
+        .Columns("A:E").ColumnWidth = 18
+        .Columns("D").ColumnWidth = 40
+    End With
+End Sub
+
+Sub WriteLog(ws As Worksheet, r As Long, fName As String, cNo As String, status As String, msg As String, code As Integer)
+    ws.Cells(r, 1).Value = fName
+    ws.Cells(r, 2).Value = cNo
+    ws.Cells(r, 3).Value = status
+    ws.Cells(r, 4).Value = msg
+    
+    Dim color As Long
+    Select Case code
+        Case 1: color = RGB(146, 208, 80)  ' 1:绿
+        Case 2: color = RGB(255, 192, 0)   ' 2:黄
+        Case 3: color = RGB(255, 0, 0)     ' 3:红
+        Case 4: color = RGB(166, 166, 166) ' 4:灰
+        Case 5: color = RGB(112, 48, 160)  ' 5:紫
+        Case Else: color = xlNone
+    End Select
+    
+    ws.Cells(r, 3).Interior.color = color
+    If code = 3 Or code = 5 Then ws.Cells(r, 3).Font.color = vbWhite
+End Sub
+
+Function CleanFileName(s As String) As String
+    Dim invalidChars As String, i As Integer
+    invalidChars = "\/:*?""<>|"
+    For i = 1 To Len(invalidChars)
+        s = Replace(s, Mid(invalidChars, i, 1), "_")
+    Next i
+    s = Replace(s, vbCr, ""): s = Replace(s, vbLf, "")
+    CleanFileName = Trim(s)
+End Function
+
+Sub 一键初始化按钮()
+    Dim btn As Object
+    Dim ws As Worksheet
+    Set ws = ThisWorkbook.Worksheets(1)
+    On Error Resume Next
+    ws.Shapes("BtnRunAuto").Delete
+    On Error GoTo 0
+    Set btn = ws.Buttons.Add(450, 10, 120, 30)
+    With btn
+        .Name = "BtnRunAuto"
+        .OnAction = "RunBatchProcess_MultiSheet"
+        .Caption = "执行多Sheet全量版"
+        .Font.Size = 10
+        .Font.Bold = True
+    End With
+    MsgBox "按钮已生成：支持多Sheet全量提取！"
+End Sub
